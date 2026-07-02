@@ -1,0 +1,294 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Rearc Data Quest pipeline for mirroring BLS PR data and saving Data USA population JSON to S3.
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Globally unique S3 bucket name for the republished BLS PR dataset.
+  BlsContactEmail:
+    Type: String
+    Description: Contact email included in the BLS User-Agent header.
+  DatasetPrefix:
+    Type: String
+    Default: bls/pr/
+    Description: S3 prefix for mirrored BLS PR files.
+  ManifestKey:
+    Type: String
+    Default: _state/bls-pr-manifest.json
+    Description: S3 key for the private sync manifest.
+  ScheduleExpression:
+    Type: String
+    Default: rate(1 day)
+    Description: EventBridge schedule for the sync Lambda.
+  PopulationApiUrl:
+    Type: String
+    Default: "https://api.datausa.io/tesseract/data.jsonrecords?cube=acs_yg_total_population_5&drilldowns=Nation%2CYear&measures=Population"
+    Description: Data USA population API URL for Part 2.
+  PopulationJsonKey:
+    Type: String
+    Default: datausa/population.json
+    Description: S3 key for the Part 2 population API JSON file.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 300
+    MemorySize: 512
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        LOG_LEVEL: INFO
+
+Resources:
+  ReportQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 360
+
+  ReportQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ReportQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowS3ToSendPopulationJsonEvents
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ReportQueue.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:s3:::${BucketName}
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  DatasetBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: ReportQueuePolicy
+    Properties:
+      BucketName: !Ref BucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt ReportQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: !Ref PopulationJsonKey
+
+  DatasetBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DatasetBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PublicReadBlsDatasetObjects
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub arn:${AWS::Partition}:s3:::${BucketName}/${DatasetPrefix}*
+          - Sid: PublicReadPopulationJsonObject
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub arn:${AWS::Partition}:s3:::${BucketName}/${PopulationJsonKey}
+          - Sid: PublicListBlsDatasetPrefix
+            Effect: Allow
+            Principal: "*"
+            Action: s3:ListBucket
+            Resource: !Sub arn:${AWS::Partition}:s3:::${BucketName}
+            Condition:
+              StringLike:
+                s3:prefix:
+                  - !Sub ${DatasetPrefix}*
+
+  SyncFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SyncLogs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:*
+        - PolicyName: SyncS3Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::${BucketName}
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${BucketName}/*
+
+  SyncFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: bls_sync.handler
+      Role: !GetAtt SyncFunctionRole.Arn
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref BucketName
+          DATASET_PREFIX: !Ref DatasetPrefix
+          MANIFEST_KEY: !Ref ManifestKey
+          BLS_CONTACT_EMAIL: !Ref BlsContactEmail
+          POPULATION_API_URL: !Ref PopulationApiUrl
+          POPULATION_JSON_KEY: !Ref PopulationJsonKey
+
+  ReportFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReportLogs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:*
+        - PolicyName: ReportS3Read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::${BucketName}/${DatasetPrefix}pr.data.0.Current
+                  - !Sub arn:${AWS::Partition}:s3:::${BucketName}/${PopulationJsonKey}
+        - PolicyName: ReportSqsRead
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource: !GetAtt ReportQueue.Arn
+
+  ReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: report_handler.handler
+      Role: !GetAtt ReportFunctionRole.Arn
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref BucketName
+          BLS_DATA_KEY: !Sub ${DatasetPrefix}pr.data.0.Current
+          POPULATION_JSON_KEY: !Ref PopulationJsonKey
+      Events:
+        PopulationJsonQueue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ReportQueue.Arn
+            BatchSize: 1
+
+  DailySyncRule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: !Ref ScheduleExpression
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt SyncFunction.Arn
+          Id: SyncFunction
+
+  DailySyncPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref SyncFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DailySyncRule.Arn
+
+Outputs:
+  BucketName:
+    Description: S3 bucket containing the republished BLS PR dataset.
+    Value: !Ref DatasetBucket
+  PublicDatasetListUrl:
+    Description: Public S3 list URL for the BLS PR dataset prefix.
+    Value: !Sub https://${BucketName}.s3.${AWS::Region}.${AWS::URLSuffix}/?list-type=2&prefix=${DatasetPrefix}
+  CurrentDataFileUrl:
+    Description: Public S3 URL for pr.data.0.Current after the first sync run.
+    Value: !Sub https://${BucketName}.s3.${AWS::Region}.${AWS::URLSuffix}/${DatasetPrefix}pr.data.0.Current
+  PopulationJsonUrl:
+    Description: Public S3 URL for the Data USA population JSON.
+    Value: !Sub https://${BucketName}.s3.${AWS::Region}.${AWS::URLSuffix}/${PopulationJsonKey}
+  SyncFunctionName:
+    Description: Scheduled Lambda function that syncs the BLS PR dataset and Data USA population JSON.
+    Value: !Ref SyncFunction
+  ReportFunctionName:
+    Description: SQS-triggered Lambda function that logs Part 3 reports.
+    Value: !Ref ReportFunction
+  ReportQueueUrl:
+    Description: SQS queue populated when the Data USA population JSON is written.
+    Value: !Ref ReportQueue
+  ReportQueueArn:
+    Description: ARN of the SQS queue populated by S3 notifications.
+    Value: !GetAtt ReportQueue.Arn
+  DatasetPrefixS3Uri:
+    Description: S3 URI for the mirrored BLS PR dataset prefix.
+    Value: !Sub s3://${BucketName}/${DatasetPrefix}
+  CurrentDataFileS3Uri:
+    Description: S3 URI for pr.data.0.Current after the first sync run.
+    Value: !Sub s3://${BucketName}/${DatasetPrefix}pr.data.0.Current
+  PopulationJsonS3Uri:
+    Description: S3 URI for the Data USA population JSON.
+    Value: !Sub s3://${BucketName}/${PopulationJsonKey}
+  SyncFunctionArn:
+    Description: ARN of the scheduled sync Lambda function.
+    Value: !GetAtt SyncFunction.Arn
+  ReportFunctionArn:
+    Description: ARN of the SQS-triggered report Lambda function.
+    Value: !GetAtt ReportFunction.Arn
+  DailySyncRuleName:
+    Description: EventBridge rule that runs the sync Lambda daily.
+    Value: !Ref DailySyncRule
+  SyncLogGroupName:
+    Description: CloudWatch log group name for the sync Lambda.
+    Value: !Sub /aws/lambda/${SyncFunction}
+  ReportLogGroupName:
+    Description: CloudWatch log group name for the report Lambda.
+    Value: !Sub /aws/lambda/${ReportFunction}
